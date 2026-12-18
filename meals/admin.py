@@ -1,5 +1,5 @@
 from django.contrib import admin
-from .models import Allergene, Plat, Repas, Ticket
+from .models import Allergene, Plat, Repas, Reservation, Ticket
 
 @admin.register(Allergene)
 class AllergeneAdmin(admin.ModelAdmin):
@@ -20,3 +20,8 @@ class RepasAdmin(admin.ModelAdmin):
 class TicketAdmin(admin.ModelAdmin):
     list_display = ("etudiant", "repas", "montant", "etat", "cree_le")
     list_filter = ("etat",)
+
+@admin.register(Reservation)
+class ReservationAdmin(admin.ModelAdmin):
+    list_display = ("id", "etudiant", "creee_le", "total", "etat")
+    list_filter = ("etat", "creee_le")

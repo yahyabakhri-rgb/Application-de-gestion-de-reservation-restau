@@ -6,7 +6,8 @@ from django.db import transaction
 from django.db.models import Prefetch
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
-from .models import Allergene, Repas, Ticket, est_ferme
+from .models import Allergene, Repas, Reservation, Ticket, est_ferme
+from accounts.models import Journal
 
 
 def meal_list(request):
@@ -19,7 +20,7 @@ def meal_list(request):
 @login_required
 def booking(request):
     if request.method != "POST": return redirect("meal_list")
-    ids = request.POST.getlist("repas")
+    ids = request.POST.getlist("repas") or request.session.get("selection_repas", [])
     if not ids:
         messages.error(request, "Sélectionnez au moins un repas."); return redirect("meal_list")
     with transaction.atomic():
@@ -30,20 +31,31 @@ def booking(request):
         meals = [meal for meal in meals if meal.pk not in active]
         risky = [meal for meal in meals if set(meal.plats.values_list("allergenes__id", flat=True)) & set(request.user.allergies.values_list("id", flat=True))]
         if risky and request.POST.get("confirmer_allergie") != "oui":
-            messages.error(request, "Attention : un ou plusieurs repas contiennent un allergène déclaré. Confirmez explicitement pour continuer."); return redirect("meal_list")
+            request.session["selection_repas"] = [meal.pk for meal in meals]
+            total = sum((meal.prix for meal in meals), Decimal("0.00"))
+            return render(request, "meals/review.html", {"meals": meals, "risky": risky, "total": total})
+        if request.POST.get("etape") != "confirmer":
+            request.session["selection_repas"] = [meal.pk for meal in meals]
+            total = sum((meal.prix for meal in meals), Decimal("0.00"))
+            return render(request, "meals/review.html", {"meals": meals, "risky": risky, "total": total})
         total = sum((meal.prix for meal in meals), Decimal("0.00"))
         user = request.user.__class__.objects.select_for_update().get(pk=request.user.pk)
         if user.solde < total:
             messages.error(request, f"Solde insuffisant : il manque {total - user.solde:.2f} Dhs."); return redirect("meal_list")
         user.solde -= total; user.save(update_fields=["solde"])
-        Ticket.objects.bulk_create([Ticket(etudiant=user, repas=meal, montant=meal.prix) for meal in meals])
-    messages.success(request, f"Réservation confirmée. Total débité : {total:.2f} Dhs.")
+        reservation = Reservation.objects.create(etudiant=user, total=total)
+        Ticket.objects.bulk_create([Ticket(etudiant=user, reservation=reservation, repas=meal, montant=meal.prix) for meal in meals])
+        Journal.objects.create(utilisateur=user, action="reservation_confirmee", details={"reservation_id": reservation.pk, "repas": [meal.pk for meal in meals], "total": str(total)})
+    request.session.pop("selection_repas", None)
+    messages.success(request, f"Réservation confirmée. Total débité : {total:.2f} Dhs. Nouveau solde : {user.solde:.2f} Dhs.")
     return redirect("tickets")
 
 
 @login_required
 def tickets(request):
-    return render(request, "meals/tickets.html", {"tickets": Ticket.objects.filter(etudiant=request.user).select_related("repas")})
+    reservations = Reservation.objects.filter(etudiant=request.user).prefetch_related("tickets__repas")
+    loose_tickets = Ticket.objects.filter(etudiant=request.user, reservation__isnull=True).select_related("repas")
+    return render(request, "meals/tickets.html", {"reservations": reservations, "tickets": loose_tickets})
 
 
 @login_required
@@ -55,6 +67,7 @@ def cancel_ticket(request, pk):
                 user = request.user.__class__.objects.select_for_update().get(pk=request.user.pk)
                 user.solde += ticket.montant; user.save(update_fields=["solde"])
                 ticket.etat = Ticket.Etat.ANNULE; ticket.save(update_fields=["etat"])
+                Journal.objects.create(utilisateur=user, action="ticket_annule", details={"ticket_id": ticket.pk, "remboursement": str(ticket.montant)})
                 messages.success(request, "Ticket annulé et montant recrédité.")
             else: messages.error(request, "Ce ticket ne peut plus être annulé.")
     return redirect("tickets")
